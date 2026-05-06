@@ -9,57 +9,57 @@ clear; clc; close all;
 cfg = struct();
 
 % demo / intent
-cfg.demo.demoLen = 100;
-cfg.demo.demo_dt = 0.1;
-cfg.demo.alpha = 0.1;
+cfg.demo.demoLen = 100;      % 示教轨迹离散点数（越大时间分辨率越高，但计算更慢）
+cfg.demo.demo_dt = 0.1;      % 示教轨迹采样周期，单位秒（总时长约 = demoLen * demo_dt）
+cfg.demo.alpha = 0.1;        % FMP 时间特征指数权重（越大越强调后段时间差异）
 
 % FMP / interpolation
-cfg.fmp.N_C = 20;
-cfg.fmp.dt = 0.01;
-cfg.fmp.interp_dist = 0.5;
-cfg.fmp.via_trim = 0.05;
+cfg.fmp.N_C = 20;            % FMP 模糊聚类中心数（越大拟合能力更强，但更易过拟合且更慢）
+cfg.fmp.dt = 0.01;           % 在线轨迹时间步长，单位秒（越小轨迹更细，数据量更大）
+cfg.fmp.interp_dist = 0.5;   % 局部路径插值间距（越小 via 点更密、更平滑但更慢）
+cfg.fmp.via_trim = 0.05;     % 去除分段首尾 via 点的时间边距，单位秒（避免拼接端点硬拐）
 
 % environment
-cfg.env.num_obs_target = 40;
-cfg.env.min_gap = 1.0;
-cfg.env.rng_seed = 2025;
-cfg.env.max_tries = 20000;
-cfg.env.rrt_inflation = 0.5;
-cfg.env.safe_margin = 0.5;
+cfg.env.num_obs_target = 40; % 随机障碍物目标数量（越大场景更拥挤）
+cfg.env.min_gap = 1.0;       % 障碍物最小间距（越大障碍越分散）
+cfg.env.rng_seed = 2025;     % 随机种子（固定后结果可复现）
+cfg.env.max_tries = 20000;   % 障碍物采样最大尝试次数（防止生成阶段死循环）
+cfg.env.rrt_inflation = 0.5; % RRT* 碰撞膨胀半径（越大越保守更安全，但可行空间更小）
+cfg.env.safe_margin = 0.5;   % 示教轨迹危险区判定安全边距（越大越容易触发局部重规划）
 
 % rrt core
-cfg.rrt.step_size = 1.5;
-cfg.rrt.r_neighbor = 4.0;
-cfg.rrt.max_iter = 6000;
-cfg.rrt.edge_sample_step = 0.5;
-cfg.rrt.goal_bias_pre = 0.15;
+cfg.rrt.step_size = 1.5;       % RRT* 单步扩展长度（越大搜索更快但路径更折）
+cfg.rrt.r_neighbor = 4.0;      % rewiring 邻域半径（越大重连更充分但更耗时）
+cfg.rrt.max_iter = 6000;       % 单次 RRT* 最大迭代上限（防止最坏情况耗时过大）
+cfg.rrt.edge_sample_step = 0.5;% 线段碰撞检测采样步长（越小检测更细更安全）
+cfg.rrt.goal_bias_pre = 0.15;  % baseline 首解前目标偏置概率（越大越快连终点，但多样性下降）
 
 % convergence stop (for baseline RRT*)
-cfg.conv.W = 200;
-cfg.conv.epsilon_rel = 1e-3;
-cfg.conv.M = 3;
-cfg.conv.lambda_k = 0.15;
+cfg.conv.W = 200;            % 收敛判定滑窗长度（迭代步）
+cfg.conv.epsilon_rel = 1e-3; % 相对改进阈值（越小收敛判定越严格）
+cfg.conv.M = 3;              % 连续命中收敛阈值次数（越大停机更稳但更慢）
+cfg.conv.lambda_k = 0.15;    % 路径代价中的转角惩罚权重（越大越偏好平滑）
 
 % lightweight refine
-cfg.refine.enable_refine = true;
-cfg.refine.budget_candidates = [25 50 100 150 200];
-cfg.refine.chosen_budget = 100;
-cfg.refine.fixed_budget = 100; % fixed by experiment: best time-quality tradeoff
+cfg.refine.enable_refine = true;                     % 是否启用首解后轻量优化
+cfg.refine.budget_candidates = [25 50 100 150 200]; % 自动选预算候选（单位：首解后成功扩展次数）
+cfg.refine.chosen_budget = 100;                      % 当前生效预算（用于日志和统计）
+cfg.refine.fixed_budget = 100;                       % 固定预算值（非 NaN 时跳过自动搜索）
 
 % intent bias sampling
-cfg.intent_bias.enable = true;
-cfg.intent_bias.p_intent_pre = 0.55;
-cfg.intent_bias.p_goal_pre = 0.15;
-cfg.intent_bias.p_uniform_pre = 0.30;
-cfg.intent_bias.p_intent_post = 0.65;
-cfg.intent_bias.p_informed_post = 0.30;
-cfg.intent_bias.p_goal_post = 0.05;
-cfg.intent_bias.sigma_intent = 1.2;
-cfg.intent_bias.post_intent_max_retry = 10;
+cfg.intent_bias.enable = true;              % 是否启用意图偏置采样（hybrid 链路）
+cfg.intent_bias.p_intent_pre = 0.55;        % 首解前意图采样概率（越大越贴示教）
+cfg.intent_bias.p_goal_pre = 0.15;          % 首解前目标点采样概率（越大越偏向尽快连终点）
+cfg.intent_bias.p_uniform_pre = 0.30;       % 首解前均匀采样概率（用于保持探索性）
+cfg.intent_bias.p_intent_post = 0.65;       % 首解后意图采样概率（越大越保持示教趋势）
+cfg.intent_bias.p_informed_post = 0.30;     % 首解后 informed 椭圆采样概率（越大收敛更快）
+cfg.intent_bias.p_goal_post = 0.05;         % 首解后目标点采样概率（微量拉向终点）
+cfg.intent_bias.sigma_intent = 1.2;         % 意图采样高斯扰动标准差（越大探索更散）
+cfg.intent_bias.post_intent_max_retry = 10; % 首解后意图采样不满足约束时最大重试次数
 
 % metrics
-cfg.metrics.ics_mode = 'score01';
-cfg.metrics.ics_eps = 1e-9;
+cfg.metrics.ics_mode = 'score01'; % ICS 评分模式（当前为 0~1，越大越像示教）
+cfg.metrics.ics_eps = 1e-9;       % ICS 数值稳定项（防止除零）
 
 %% 1. Offline intent learning
 disp('1. Training offline FMP model...');
