@@ -1,0 +1,9 @@
+# MATLAB autosave / temp
+*.asv
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+
+# local tool cache
+.workbuddy/
