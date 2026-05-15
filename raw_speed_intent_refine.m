@@ -4,20 +4,36 @@
 %  - Intent Consistency Score (ICS) added for evaluation
 % =========================================================================
 clear; clc; close all;
+script_dir = fileparts(mfilename('fullpath'));
+if isempty(script_dir)
+    script_dir = pwd;
+end
+addpath(fullfile(script_dir, 'func'), '-begin');
 
 %% Unified parameters (all tunable)
 cfg = struct();
 
 % demo / intent
-cfg.demo.demoLen = 100;      % 示教轨迹离散点数（越大时间分辨率越高，但计算更慢）
+cfg.demo.demoLen = 150;      % 示教轨迹离散点数（越大时间分辨率越高，但计算更慢）
 cfg.demo.demo_dt = 0.1;      % 示教轨迹采样周期，单位秒（总时长约 = demoLen * demo_dt）
 cfg.demo.alpha = 0.1;        % FMP 时间特征指数权重（越大越强调后段时间差异）
 
 % FMP / interpolation
 cfg.fmp.N_C = 20;            % FMP 模糊聚类中心数（越大拟合能力更强，但更易过拟合且更慢）
-cfg.fmp.dt = 0.01;           % 在线轨迹时间步长，单位秒（越小轨迹更细，数据量更大）
+cfg.fmp.dt = 0.05;           % 在线轨迹时间步长，单位秒（越小轨迹更细，数据量更大）
 cfg.fmp.interp_dist = 0.5;   % 局部路径插值间距（越小 via 点更密、更平滑但更慢）
 cfg.fmp.via_trim = 0.05;     % 去除分段首尾 via 点的时间边距，单位秒（避免拼接端点硬拐）
+cfg.fmp.transition_ratio = 0.10; % Soft Boundary Blending 过渡区占总时长比例（可调 0.05/0.10）
+
+cfg.fmp.transition_gamma = 1.0;  % boundary region preference to demo trajectory (>1 means stronger preference)
+
+% robust defaults for backward compatibility
+if ~isfield(cfg.fmp, 'transition_ratio')
+    cfg.fmp.transition_ratio = 0.10;
+end
+if ~isfield(cfg.fmp, 'transition_gamma')
+    cfg.fmp.transition_gamma = 1.0;
+end
 
 % environment
 cfg.env.num_obs_target = 40; % 随机障碍物目标数量（越大场景更拥挤）
@@ -25,7 +41,7 @@ cfg.env.min_gap = 1.0;       % 障碍物最小间距（越大障碍越分散）
 cfg.env.rng_seed = 2025;     % 随机种子（固定后结果可复现）
 cfg.env.max_tries = 20000;   % 障碍物采样最大尝试次数（防止生成阶段死循环）
 cfg.env.rrt_inflation = 0.5; % RRT* 碰撞膨胀半径（越大越保守更安全，但可行空间更小）
-cfg.env.safe_margin = 0.5;   % 示教轨迹危险区判定安全边距（越大越容易触发局部重规划）
+cfg.env.safe_margin = 0.2;   % 示教轨迹危险区判定安全边距（越大越容易触发局部重规划）
 
 % rrt core
 cfg.rrt.step_size = 1.5;       % RRT* 单步扩展长度（越大搜索更快但路径更折）
@@ -273,13 +289,68 @@ if ~isempty(all_via_points)
     all_via_points = all_via_points(:, unique_idx);
 
     via_time_scaled = (demoLen*demo_dt*demo_dura) * (all_via_times / (demoLen*demo_dt));
-    y_mod_x = fuzregre_modulation_yout(timeinput, demo_dura, alpha, N_Data, N_C, C_x, pInvCov_x, p1_u_x, [1 2], [3], via_time_scaled, all_via_points(1,:), 1);
-    y_mod_y = fuzregre_modulation_yout(timeinput, demo_dura, alpha, N_Data, N_C, C_y, pInvCov_y, p1_u_y, [1 2], [3], via_time_scaled, all_via_points(2,:), 1);
+    y_mod_x = call_fmp_modulation(timeinput, demo_dura, alpha, N_Data, N_C, C_x, pInvCov_x, p1_u_x, [1 2], [3], via_time_scaled, all_via_points(1,:), 1, cfg.fmp.transition_ratio, cfg.fmp.transition_gamma);
+    y_mod_y = call_fmp_modulation(timeinput, demo_dura, alpha, N_Data, N_C, C_y, pInvCov_y, p1_u_y, [1 2], [3], via_time_scaled, all_via_points(2,:), 1, cfg.fmp.transition_ratio, cfg.fmp.transition_gamma);
 else
     y_mod_x = x_line;
     y_mod_y = y_line;
 end
 t_fmp_optimize = toc(t_start_fmp);
+
+%% 4.5 局部折角检测与精准平滑 (Local Corner Smoothing)
+disp('4.5 Running local corner detection and smoothing...');
+
+% 1. 计算轨迹的航向角 (Heading / Yaw)
+dx = gradient(y_mod_x);
+dy = gradient(y_mod_y);
+headings = atan2(dy, dx);
+
+% 2. 计算相邻点航向角的绝对变化率 (检测折线)
+d_headings = abs(diff(headings));
+% 处理角度在 -pi 到 pi 之间的翻转问题
+d_headings = min(d_headings, 2*pi - d_headings);
+d_headings = [0, d_headings]; % 补齐数组长度
+
+% ------------------- 核心可调参数 -------------------
+% angle_threshold: 判定为“折线”的角度突变阈值。0.05 弧度约等于 2.8 度
+angle_threshold = 0.01;  
+% local_window: 发现折线点后，向前向后抹平多大范围（越大倒角越圆，越小越贴近原路径）
+local_window = 0.1;       
+% --------------------------------------------------
+
+% 3. 找出所有超过阈值的“折线突变点”
+sharp_indices = find(d_headings > angle_threshold);
+
+if ~isempty(sharp_indices)
+    fprintf('   Detected %d sharp points. Applying local filleting...\n', length(sharp_indices));
+    
+    % 4. 创建一个逻辑掩码(Mask)，只标记需要平滑的“一小段”区域
+    smooth_mask = false(size(y_mod_x));
+    for i = 1:length(sharp_indices)
+        idx = sharp_indices(i);
+        % 限制窗口边界，防止索引越界或修改起点/终点
+        start_idx = max(2, idx - local_window);       
+        end_idx = min(length(y_mod_x)-1, idx + local_window); 
+        smooth_mask(start_idx:end_idx) = true;
+    end
+    
+    % 5. 提取出所有被标记的独立“折角区域”
+    regions = bwconncomp(smooth_mask);
+    
+    % 6. 只针对这些被挑出来的区域执行高斯平滑
+    for r = 1:regions.NumObjects
+        idx_range = regions.PixelIdxList{r}';
+        smooth_len = length(idx_range);
+        
+        % 'gaussian' 滤波能够形成非常完美的 S 型软过渡，且绝不影响非标记区
+        y_mod_x(idx_range) = smoothdata(y_mod_x(idx_range), 'gaussian', smooth_len);
+        y_mod_y(idx_range) = smoothdata(y_mod_y(idx_range), 'gaussian', smooth_len);
+    end
+else
+    disp('   No sharp corners detected. Trajectory is already globally smooth.');
+end
+
+
 
 %% 5. Quantitative report: time + jerk + ICS
 disp('5. Computing quantitative report...');
@@ -979,4 +1050,19 @@ function path_rs = resample_path_by_arclength(path_xy, n_samples)
     xq = interp1(s, path_xy(1,:), sq, 'linear');
     yq = interp1(s, path_xy(2,:), sq, 'linear');
     path_rs = [xq; yq];
+end
+
+function y1 = call_fmp_modulation(Data_test, demo_dura, alpha, N_Data, N_C, C1, pInvCov1, p1_u1, Location_X, Location_Y, via_time, via_point, Location_V, transition_ratio, transition_gamma)
+    % Compatible wrapper: supports 13/14/15-arg versions on MATLAB path
+    n_in = nargin('fuzregre_modulation_yout');
+    if n_in < 0 || n_in >= 15
+        y1 = fuzregre_modulation_yout(Data_test, demo_dura, alpha, N_Data, N_C, C1, pInvCov1, p1_u1, ...
+                                      Location_X, Location_Y, via_time, via_point, Location_V, transition_ratio, transition_gamma);
+    elseif n_in >= 14
+        y1 = fuzregre_modulation_yout(Data_test, demo_dura, alpha, N_Data, N_C, C1, pInvCov1, p1_u1, ...
+                                      Location_X, Location_Y, via_time, via_point, Location_V, transition_ratio);
+    else
+        y1 = fuzregre_modulation_yout(Data_test, demo_dura, alpha, N_Data, N_C, C1, pInvCov1, p1_u1, ...
+                                      Location_X, Location_Y, via_time, via_point, Location_V);
+    end
 end

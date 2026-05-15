@@ -1,4 +1,13 @@
-function [y1] = fuzregre_modulation_yout(Data_test,demo_dura,alpha,N_Data,N_C, C1, pInvCov1, p1_u1, Location_X, Location_Y, via_time, via_point,Location_V)
+function [y1] = fuzregre_modulation_yout(Data_test,demo_dura,alpha,N_Data,N_C, C1, pInvCov1, p1_u1, Location_X, Location_Y, via_time, via_point,Location_V, transition_ratio, transition_gamma)
+
+if nargin < 14 || isempty(transition_ratio)
+    transition_ratio = 0.10;
+end
+transition_ratio = max(0, min(0.5, transition_ratio));
+if nargin < 15 || isempty(transition_gamma)
+    transition_gamma = 1.0;
+end
+transition_gamma = max(1.0, transition_gamma);
 
 D_y = size(Location_Y, 2);
 D_C = size(C1, 1);
@@ -108,6 +117,46 @@ for i = 1:N_C1
 end
 
 temp = 1./MD2;
+
+% Soft Boundary Blending for added avoidance clusters
+if N_C1 > N_C && ~isempty(via_time)
+    t = Data_test(1, :);
+    core_start = min(via_time);
+    core_end = max(via_time);
+    total_time = max(eps, t(end) - t(1));
+    transition_len = transition_ratio * total_time; % transition zone length
+    eps_mask = 1e-6;
+
+    decay_mask = eps_mask * ones(1, N_Data);
+
+    core_idx = (t >= core_start) & (t <= core_end);
+    decay_mask(core_idx) = 1;
+
+    if transition_len > 0
+        % Left transition: eps -> 1
+        left_start = core_start - transition_len;
+        left_idx = (t >= left_start) & (t < core_start);
+        if any(left_idx)
+            s = (t(left_idx) - left_start) / transition_len; % [0,1]
+            blend = 0.5 - 0.5 * cos(pi * s);
+            blend = blend .^ transition_gamma;
+            decay_mask(left_idx) = eps_mask + (1 - eps_mask) * blend;
+        end
+
+        % Right transition: 1 -> eps
+        right_end = core_end + transition_len;
+        right_idx = (t > core_end) & (t <= right_end);
+        if any(right_idx)
+            s = (t(right_idx) - core_end) / transition_len; % [0,1]
+            blend = 0.5 + 0.5 * cos(pi * s);
+            blend = blend .^ transition_gamma;
+            decay_mask(right_idx) = eps_mask + (1 - eps_mask) * blend;
+        end
+    end
+
+    temp(N_C+1:N_C1, :) = temp(N_C+1:N_C1, :) .* decay_mask;
+end
+
 U = temp ./ sum(temp, 1);
 
 for j=1:N_C1

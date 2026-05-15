@@ -1,0 +1,220 @@
+% ========================= Methodology (Insert-Only Block) =========================
+% Paste this block into your main IEEEtran manuscript body after Introduction.
+% This file intentionally contains NO title/author/abstract/introduction content.
+
+\section{Methodology}
+\subsection{System Overview}
+We propose a real-time, intention-preserving local obstacle avoidance framework that integrates demonstration-driven motion priors with adaptive local replanning and smooth trajectory modulation. The full pipeline consists of four stages. First, an offline TA-HDI-FMP model is trained from a single demonstration to capture the operator's nominal motion intent in both spatial and phase domains. Second, during online execution, the system evaluates collision risk along the nominal trajectory and extracts only those temporal indices that enter obstacle-inflated regions, yielding compact local replanning windows instead of global replanning. Third, for each local window, an intent-biased Informed RRT* planner generates feasible avoidance paths using a probabilistic sampling policy centered around the demonstrated intent, followed by a lightweight post-first-solution refine stage with latency-aware budget control. Fourth, the resulting via-points are injected into the FMP model through algebraic cluster modulation, and a soft boundary blending mechanism gradually attenuates newly introduced avoidance clusters near transition boundaries.
+
+The design principle is to preserve the global demonstrated intent while applying local corrections only in danger windows. More specifically, the nominal motion is never discarded; it is treated as the global reference trajectory that provides phase structure, spatial style, and a default safe behavior in obstacle-free regions. The local replanning module is therefore responsible only for correcting the trajectory where the demonstration intersects inflated obstacles. This separation keeps the online computation compact and makes the resulting method easier to interpret, since each stage has a clear functional role: learning, detection, replanning, and modulation.
+
+In practice, this means that the framework does not search for a new solution from scratch at every time step. Instead, it preserves the demonstration-derived geometry wherever possible and only introduces local corrections when the nominal path becomes unsafe. This design is especially suitable for manipulation tasks, where the end-effector path often contains a strong stylistic preference that should not be destroyed by a generic planner.
+
+The pipeline can also be viewed as a hierarchical correction process. The first layer learns what the motion should look like, the second layer decides where intervention is required, the third layer computes a safe local alternative, and the final layer blends that alternative back into the original primitive. This hierarchy keeps the method modular and allows each stage to be modified independently during deployment.
+
+From an implementation perspective, the framework operates on a shared trajectory representation across all stages. The offline learner produces a nominal primitive that captures the demonstrated geometric trend and timing pattern. During execution, the same representation is used to identify unsafe windows, generate local via-points, and guide the final modulation step. This avoids format conversion between modules and reduces the chance of inconsistency between planning and modulation.
+
+The resulting architecture is particularly suitable for real-time robotic deployment because the expensive learning procedure is completed offline, while the online stage only solves short local planning problems and performs algebraic trajectory updates. As a result, the robot can react to obstacles without abandoning the style encoded in the original demonstration.
+
+\begin{figure*}[!t]
+\centering
+\fbox{\parbox[c][2.0in][c]{0.95\textwidth}{\centering\textit{Placeholder for system architecture diagram.}\\
+Offline TA-HDI-FMP learning $\rightarrow$ danger-zone extraction $\rightarrow$ intent-biased local replanning $\rightarrow$ soft-boundary modulation}}
+\caption{Overall system architecture of the proposed intention-preserving local obstacle avoidance framework.}
+\label{fig:method_overview}
+\end{figure*}
+
+\subsection{Preliminary: Intent Modeling via TA-HDI-FMP}
+Let a single demonstration trajectory be
+\begin{equation}
+\boldsymbol{\tau}_d=\{\mathbf{x}(t)\}_{t=0}^{T}, \quad \mathbf{x}(t)\in\mathbb{R}^{d}.
+\end{equation}
+We construct fuzzy local models using GK/FCM-type clustering to encode spatial covariance structure and local regression dynamics. For output channel \(r\), the primitive output is
+\begin{equation}
+\xi_{r}(\kappa)=\sum_{l=1}^{L_{r}} \mu_{C_{r}^{l}}(s(\kappa)) \cdot \xi_{r}^{l}(\kappa),
+\label{eq:fmp_output_insert}
+\end{equation}
+where \(\mu_{C_r^l}\) denotes the membership of cluster \(C_r^l\), and \(s(\kappa)\) is the phase feature.
+
+To improve alignment under variable execution speeds, we use an exponential phase term rather than linear time:
+\begin{equation}
+s(t)=\exp(\alpha \hat{t}), \qquad \hat{t}=t/T,
+\label{eq:phase_insert}
+\end{equation}
+where \(\alpha>0\) controls temporal emphasis. This representation better preserves local intent structure in later modulation stages.
+
+The use of fuzzy clustering is important for two reasons. First, the local covariance structure allows the model to encode anisotropic motion patterns, which is preferable to isotropic kernels when the demonstration contains direction-dependent variations. Second, the learned local regressors provide a modular interface for online modulation: via-points can be inserted as additional local constraints without retraining the entire model. This is particularly useful in obstacle avoidance, where the nominal path should remain intact except in the affected window.
+
+From a practical standpoint, the exponential phase feature acts as a soft temporal reparameterization. In portions of the trajectory where fine-grained control is needed, the phase becomes more sensitive to timing differences, which helps the primitive preserve the demonstrated motion style when the robot speed or local path length changes. In our implementation, this phase encoding is used consistently across the nominal learning and the online modulation steps.
+
+An additional benefit of this formulation is that it separates the spatial and temporal roles of the demonstration. The spatial component determines where the robot should move, while the phase feature determines how the motion should unfold over time. This separation is useful when the local replanning module inserts new via-points, because the replanned path can inherit the same phase progression instead of being treated as an entirely new motion. From the perspective of robot execution, this also makes the learned primitive easier to adapt across runs with different speeds.
+
+The learned TA-HDI-FMP model serves as a nominal generator, producing \(\boldsymbol{\tau}_{\text{nom}}\) in obstacle-free conditions. During online operation, local replanning does not replace this nominal representation globally; instead, it provides sparse local constraints that are fused into the fuzzy model. This separation is central to our design: the demonstration remains the global prior, while local feasibility is injected only where needed.
+
+\subsection{Intent-Biased Hybrid Local Replanning}
+\subsubsection{Danger Zone Extraction}
+Given nominal output \(\boldsymbol{\tau}_{\text{nom}}\), collision risk is evaluated against circles and oriented bounding boxes with margin inflation. Let \(\mathcal{O}\) be the obstacle set and \(\mathcal{I}_d\) be the danger index set:
+\begin{equation}
+\mathcal{I}_{d}=\left\{\kappa \mid \mathbf{x}_{\text{nom}}(\kappa)\in \mathrm{Inflated}(\mathcal{O};m_s)\right\},
+\label{eq:danger_insert}
+\end{equation}
+where \(m_s\) is a safety margin. Contiguous danger indices are grouped into local replanning windows:
+\begin{equation}
+\mathcal{W}_j=[\kappa_{j,\text{start}}-\Delta,\ \kappa_{j,\text{end}}+\Delta].
+\label{eq:window_insert}
+\end{equation}
+Only \(\mathcal{W}_j\) windows are replanned; non-danger regions remain untouched.
+
+\begin{figure}[!t]
+\centering
+\fbox{\parbox[c][1.35in][c]{0.92\columnwidth}{\centering\textit{Placeholder for danger-zone extraction and local window visualization.}}}
+\caption{Danger-zone detection and local replanning window extraction.}
+\label{fig:danger_window_insert}
+\end{figure}
+
+This danger-zone design is intentionally conservative. The inflated obstacle representation enlarges the forbidden region so that replanning is triggered before the nominal motion reaches a geometrically tight area. As a result, the local planner receives a short and well-defined segment that is easier to solve in real time. In practice, the danger windows also simplify downstream modulation because the via-points are concentrated only where the nominal path needs correction.
+
+The local replanning window is therefore not merely a collision alarm; it is also a structural simplification of the optimization problem. By extracting only the segment that is actually affected by the obstacle, the planner avoids spending computation on parts of the path that are already satisfactory. This is one reason the proposed framework can remain responsive even when the demonstration trajectory is long.
+
+We further keep a small expansion margin around each danger segment so that the replanned path can reconnect to the untouched nominal trajectory with enough context. Without this margin, the replanner would tend to generate a path that is feasible locally but awkward when merged with the surrounding segments. The expansion step therefore plays a practical role in reducing boundary mismatch between the old and new trajectory pieces.
+
+\subsubsection{Intent-Biased Gaussian Sampling}
+Instead of global blind sampling, we use a mixture policy:
+\begin{equation}
+p(\mathbf{z})=
+P_{\text{intent}}\,p_{\mathcal{N}}(\mathbf{z}\mid \mathbf{z}_{\text{intent}},\sigma^2\mathbf{I})
++P_{\text{goal}}\,\delta(\mathbf{z}-\mathbf{z}_g)
++P_{\text{uniform}}\,p_U(\mathbf{z}),
+\label{eq:sampling_insert}
+\end{equation}
+with
+\begin{equation}
+P_{\text{intent}}+P_{\text{goal}}+P_{\text{uniform}}=1.
+\end{equation}
+Here, \(\mathbf{z}_{\text{intent}}\) is sampled from the local nominal segment, and \(\sigma\) controls the Gaussian perturbation around intent. This policy reduces irrelevant exploration while preserving demonstrated trajectory shape.
+
+The intent term is the key to maintaining stylistic consistency. By sampling around the nominal path rather than uniformly in the workspace, the planner searches within a region that is already aligned with the demonstration. The Gaussian perturbation prevents the search from collapsing onto the nominal curve too tightly, which would otherwise reduce obstacle-avoidance freedom. The goal and uniform components are retained as complementary mechanisms: the goal component accelerates path closure, whereas the uniform component preserves feasibility in narrow or irregular environments.
+
+In implementation, the sampling distribution is used differently before and after the first feasible solution is found. Prior to feasibility, the planner allocates a larger share of probability mass to exploration and goal attraction. After feasibility, the informed region restricts sampling to improve solution quality while still allowing the intent component to bias the resulting path toward the demonstrated style.
+
+This two-stage behavior reflects the different objectives of the replanner at different times. Before the first solution exists, the main goal is to find any feasible connection quickly. After feasibility is obtained, the goal shifts toward improving path quality without excessive search overhead. The intent-biased distribution supports both phases by keeping the samples near the demonstrated corridor while still leaving enough randomness to bypass obstacles.
+
+The Gaussian perturbation parameter \(\sigma\) therefore acts as a tradeoff knob. A smaller value keeps the planner closer to the nominal intent, whereas a larger value increases exploration around that intent. In our setting, this parameter is used to preserve the overall shape of the demonstration while still allowing the path to adapt locally to obstacle geometry.
+
+Compared with standard RRT*, this mixture distribution substantially reduces the number of samples that are unrelated to the demonstrated motion corridor. The effect is not to constrain the planner to a single deterministic path, but to bias the search toward a neighborhood that is both feasible and stylistically consistent. This is especially useful in local avoidance problems, where the safest alternative often lies close to the original trajectory rather than far away from it.
+
+The informed stage further narrows the search space once a first feasible path has been obtained. At that point, the planner no longer needs to explore the entire local workspace; instead, it refines within a region that is already known to connect the start and goal. This design provides a practical balance between exploration and exploitation, which is why it is well suited to short online replanning intervals.
+
+\subsubsection{Pareto-Optimal Refine Budget}
+After first feasible path discovery, refinement is controlled by a budget \(B\). For each candidate \(B_i\), we evaluate latency increase \(\Delta t(B_i)\) and quality gain \(g(B_i)\) from
+\begin{equation}
+J(\pi)=L(\pi)+\lambda_k\sum_q |\Delta\theta_q|,
+\label{eq:path_objective_insert}
+\end{equation}
+where \(L(\pi)\) is path length and \(\Delta\theta_q\) are heading changes. A Pareto front is constructed in \((\Delta t,g)\), and the knee point is selected as \(B^\star\).
+
+This selection rule is appropriate because the marginal return of additional refinements decreases rapidly after the first feasible path is found. Very small budgets may preserve latency but miss smoother alternatives, whereas overly large budgets improve quality only marginally while consuming additional online time. The Pareto knee provides a simple and interpretable compromise between these two extremes.
+
+In our codebase, this tradeoff can also be fixed to a predefined budget when repeatability is more important than automatic adaptation. This is useful for controlled comparisons, because it allows the replanning cost to remain comparable across runs and obstacle realizations.
+
+The refine budget is not only a computational limit but also a quality control mechanism. Because the first feasible path is often already usable, additional iterations should be justified by a visible improvement in smoothness or path efficiency. The budget selection rule therefore prevents the planner from spending time on refinements whose contribution would be negligible in the final modulated trajectory.
+
+The refinement objective combines path length and heading variation because both terms are relevant to practical execution. A short path is not necessarily preferable if it contains sharp turns, and a smooth path is not necessarily acceptable if it becomes excessively long. The Pareto formulation therefore captures the two main qualities that matter in local avoidance: efficiency and smoothness. When the knee point is selected, the planner stops spending time on refinements whose incremental benefit is too small relative to their cost.
+
+\begin{figure}[!t]
+\centering
+\fbox{\parbox[c][1.2in][c]{0.92\columnwidth}{\centering\textit{Placeholder for Pareto latency-quality curve and knee-point selection.}}}
+\caption{Pareto-based refine budget selection.}
+\label{fig:pareto_insert}
+\end{figure}
+
+\subsection{Adaptive Soft Boundary Trajectory Modulation}
+\subsubsection{Algebraic Via-Point Insertion}
+Via-points \(\{(t_i,\mathbf{v}_i)\}_{i=1}^{N_v}\) from local replanning windows are injected into FMP as strong constraints by switching or adding fuzzy clusters algebraically, avoiding full retraining. The resulting model contains original intent clusters and newly added avoidance clusters.
+
+The main advantage of this algebraic insertion is that it avoids a full optimization loop. Instead of re-learning the primitive from scratch, we only update the clusters that are directly affected by the replanned path. This keeps the online pipeline lightweight and allows the nominal intent to remain the dominant structure of the trajectory outside the avoidance interval.
+
+This also makes the method easier to inspect. The original clusters continue to describe the demonstrated motion, while the inserted clusters explain how the trajectory was modified to avoid the obstacle. Because both components remain explicit in the model, the final trajectory can be interpreted as a blend of nominal intent and local correction rather than as a black-box output.
+
+In practical terms, the inserted via-points act as local anchors. They enforce obstacle-aware corrections only where the planner has determined that the nominal path is unsafe, while the original clusters continue to represent the demonstrated motion elsewhere. Because the update is performed algebraically, the modulation stage remains compatible with online execution constraints and can be applied repeatedly if multiple local obstacles are encountered.
+
+The via-point injection logic is also deliberately asymmetric. If a via-point is compatible with an existing local cluster, the model can reuse that cluster with a modified local bias. If reuse is insufficient, a new avoidance cluster is appended. This allows the model to preserve as much of the original motion structure as possible while still representing the obstacle-induced deviation explicitly.
+
+\subsubsection{Soft Boundary Blending with Cosine Decay Mask}
+Hard weight switching at boundaries can produce corner artifacts and high jerk. We therefore attenuate only the newly added avoidance-cluster weights with a cosine decay mask:
+\begin{equation}
+\mathrm{Blend}(s)=\left(0.5\pm0.5\cos(\pi s)\right)^\gamma,\quad s\in[0,1],\ \gamma\ge1.
+\label{eq:blend_insert}
+\end{equation}
+Let \([t_s,t_e]\) be the avoidance core and \(\Delta_t\) the transition length. The temporal mask is
+\begin{equation}
+m(t)=
+\begin{cases}
+1, & t\in[t_s,t_e],\\
+\epsilon+(1-\epsilon)\mathrm{Blend}(s(t)), & t\in \text{transition zones},\\
+\epsilon, & \text{otherwise},
+\end{cases}
+\label{eq:mask_insert}
+\end{equation}
+where \(\epsilon\ll1\). For each new cluster \(j\in\{N_C+1,\dots,N_C'\}\), the pre-normalized membership proxy \(\tilde{w}_j(t)\) is modulated by
+\begin{equation}
+\tilde{w}_j(t)\leftarrow \tilde{w}_j(t)\,m(t),
+\end{equation}
+while original clusters are left unscaled. Final normalized memberships are then computed as
+\begin{equation}
+\mu_j(t)=\frac{\tilde{w}_j(t)}{\sum_{k=1}^{N_C'}\tilde{w}_k(t)}.
+\label{eq:norm_insert}
+\end{equation}
+This procedure empirically reduces boundary derivative discontinuity and improves local transition smoothness while preserving avoidance behavior in the core interval.
+
+The cosine mask is symmetric and smooth by construction, which makes it suitable for boundary blending. The exponent \(\gamma\) acts as a sharpness controller: larger values suppress the new avoidance clusters more aggressively near the boundary, thereby letting the original intent clusters dominate longer in the transition region. This is useful when the user wants the robot to remain close to the demonstrated style except where obstacle clearance is required.
+
+Because the mask is only applied to newly added avoidance clusters, the nominal intent clusters remain unchanged and are recovered through the final normalization step. This design avoids direct hard switching between two unrelated trajectory families and yields a smoother transition that is easier for a manipulator to execute.
+
+The transition band between the core avoidance interval and the untouched nominal region is where most of the visible jerk tends to occur. The cosine decay mask is introduced specifically to soften this band. Intuitively, it allows the new avoidance clusters to dominate where obstacle clearance is essential, but gradually reduces their influence as the trajectory moves back into normal execution space. This soft handover is the main reason the post-modulated trajectory appears smoother near the boundary.
+
+The power term \(\gamma\) is used to adjust how quickly the mask decays. A larger value sharpens the transition, while a smaller value makes the transition more gradual. In practice, this gives a simple way to tune the balance between safety dominance in the core avoidance region and stylistic preservation near the boundary.
+
+\begin{figure}[!t]
+\centering
+\fbox{\parbox[c][1.3in][c]{0.92\columnwidth}{\centering\textit{Placeholder for cosine decay mask and membership transition plot.}}}
+\caption{Soft boundary blending for newly added avoidance clusters.}
+\label{fig:blend_insert}
+\end{figure}
+
+\subsubsection{Local Gaussian Filleting (Optional Safety-Net)}
+To suppress residual sharp corners, we evaluate local heading gradients:
+\begin{equation}
+\theta(\kappa)=\mathrm{atan2}(\dot{y}(\kappa),\dot{x}(\kappa)),\quad
+\Delta\theta(\kappa)=|\theta(\kappa)-\theta(\kappa-1)|.
+\label{eq:heading_insert}
+\end{equation}
+If \(\Delta\theta(\kappa)>\theta_{	ext{thr}}\), a Gaussian smoother is applied only to a small local window:
+\begin{equation}
+\mathbf{x}_{\text{mod}}(\kappa)\leftarrow \mathcal{G}_{\sigma_g}\big(\mathbf{x}_{\text{mod}}(\kappa)\big),\quad
+\kappa\in\mathcal{N}_{\text{local}}.
+\label{eq:fillet_insert}
+\end{equation}
+This module is optional and local by construction; it preserves global trajectory shape while reducing high-frequency jerk around sharp transitions.
+
+The purpose of this step is not to change the global path topology, but to remove small geometric irregularities that may remain after FMP modulation. Since the filter is applied only in a narrow window around the detected corner, the overall route and the avoidance decision remain unchanged. This makes the post-processing step particularly suitable as a deployment safety-net for manipulators, where local smoothness is often as important as collision avoidance.
+
+Because the smoother is local, it can be used as a final correction without re-running the entire replanning pipeline. This is useful when the trajectory is already feasible but still contains a few visually sharp turns that may be undesirable for actuator execution. In that sense, the filleting stage is a conservative post-process: it only touches the segment that exhibits excessive heading variation and leaves the rest of the trajectory intact.
+
+\begin{figure}[!t]
+\centering
+\fbox{\parbox[c][1.2in][c]{0.92\columnwidth}{\centering\textit{Placeholder for local Gaussian filleting before/after comparison.}}}
+\caption{Optional local Gaussian filleting around detected sharp corners.}
+\label{fig:fillet_insert}
+\end{figure}
+
+\subsection{Methodology Summary}
+In summary, the proposed architecture is organized as a demonstration-to-deployment chain. The offline TA-HDI-FMP module learns a nominal motion prior from a single demonstration. The online replanning layer detects unsafe local windows and uses intent-biased Informed RRT* to generate feasible via-points with bounded latency. Finally, the FMP modulation layer integrates those via-points through algebraic cluster insertion and soft boundary blending, while the optional local Gaussian filleting step removes residual sharp corners. Together, these components form a compact and interpretable architecture that preserves demonstration intent, maintains real-time responsiveness, and improves local obstacle avoidance behavior.
+
+The paper structure follows the same logic. Section III defines the intent representation and the TA-HDI-FMP model used to encode the demonstration. Section IV introduces the local replanning mechanism, including danger-zone extraction, intent-biased sampling, and budgeted refinement. Section V presents the modulation stage, where via-points are injected into the primitive and blended back through the cosine mask, followed by an optional local smoothing step. This progression from learning to replanning to modulation matches the system execution order and keeps the methodology easy to trace.
+
+Overall, the architecture can be summarized as: learn a nominal intent, detect where that intent becomes unsafe, repair the unsafe segment locally, and blend the repair back into the original motion with minimal distortion. This end-to-end organization is the central reason the method can simultaneously preserve demonstration style and handle obstacles online.
+
+The above methodology yields a unified framework in which global style is preserved by the learned intent prior, local safety is enforced by intention-biased replanning, and boundary smoothness is improved by soft membership blending with optional localized filleting. In the next section, we evaluate latency decomposition, smoothness metrics, and intent consistency against a no-intent-bias Informed RRT* baseline under identical obstacle settings.
+
+% ======================= End of Methodology (Insert-Only Block) =======================
