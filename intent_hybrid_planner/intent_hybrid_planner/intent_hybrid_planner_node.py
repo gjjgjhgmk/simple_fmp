@@ -1,0 +1,759 @@
+#!/usr/bin/env python3
+"""
+Single unified ROS 2 node for hybrid intent-based planning.
+
+Target:
+- ROS 2 Humble
+- MoveIt 2 state validity service
+- FollowJointTrajectory action adapter (placeholder execution)
+"""
+
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import rclpy
+from rclpy.action import ActionClient
+from rclpy.node import Node
+from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+
+from builtin_interfaces.msg import Duration
+from control_msgs.action import FollowJointTrajectory
+from moveit_msgs.msg import RobotState
+from moveit_msgs.srv import GetStateValidity
+from sensor_msgs.msg import JointState
+from trajectory_msgs.msg import JointTrajectory
+from trajectory_msgs.msg import JointTrajectoryPoint
+
+try:
+    import yaml
+except Exception:  # pragma: no cover - optional dependency
+    yaml = None
+
+
+class MoveItSceneMonitor:
+    """
+    Lightweight MoveIt state validity monitor using async service calls.
+
+    The orchestrator should use request_collision_check() + poll_collision_result()
+    to keep a non-blocking control loop.
+    """
+
+    def __init__(self, node: Node, joint_names: List[str], group_name: str = "manipulator") -> None:
+        self._node = node
+        self._joint_names = joint_names
+        self._group_name = group_name
+        self._client = node.create_client(GetStateValidity, "/check_state_validity")
+        self._pending_future = None
+        self._pending_angles: Optional[List[float]] = None
+        self._last_result: Optional[bool] = None
+        self._last_not_ready_warn_ts = 0.0
+        self._not_ready_warn_interval_sec = 5.0
+
+    def _build_request(self, joint_angles: List[float]) -> GetStateValidity.Request:
+        request = GetStateValidity.Request()
+        request.group_name = self._group_name
+
+        robot_state = RobotState()
+        joint_state = JointState()
+        joint_state.name = list(self._joint_names)
+        joint_state.position = [float(x) for x in joint_angles]
+        robot_state.joint_state = joint_state
+
+        request.robot_state = robot_state
+        return request
+
+    def has_pending_request(self) -> bool:
+        return self._pending_future is not None
+
+    def request_collision_check(self, joint_angles: List[float]) -> bool:
+        """
+        Start an async collision check request.
+
+        Returns True when request is sent.
+        Returns False if service is unavailable or a request is already pending.
+        """
+        if len(joint_angles) != len(self._joint_names):
+            self._node.get_logger().error(
+                "Collision check request rejected: joint vector size mismatch "
+                f"(got {len(joint_angles)}, expected {len(self._joint_names)})."
+            )
+            return False
+
+        if self._pending_future is not None:
+            self._node.get_logger().debug("Collision check request skipped: previous request still pending.")
+            return False
+
+        if not self._client.service_is_ready():
+            now = time.monotonic()
+            if now - self._last_not_ready_warn_ts >= self._not_ready_warn_interval_sec:
+                self._node.get_logger().warn(
+                    "MoveIt service /check_state_validity is not ready. "
+                    "Skip this cycle and keep loop non-blocking."
+                )
+                self._last_not_ready_warn_ts = now
+            return False
+
+        request = self._build_request(joint_angles)
+        self._pending_future = self._client.call_async(request)
+        self._pending_angles = list(joint_angles)
+        return True
+
+    def poll_collision_result(self) -> Optional[bool]:
+        """
+        Poll current async request.
+
+        Returns:
+        - True  : collision-free
+        - False : in collision or service call failed
+        - None  : still pending / no request yet
+        """
+        if self._pending_future is None:
+            return None
+
+        if not self._pending_future.done():
+            return None
+
+        try:
+            response = self._pending_future.result()
+            is_valid = bool(response.valid)
+            self._last_result = is_valid
+            return is_valid
+        except Exception as exc:  # pylint: disable=broad-except
+            self._node.get_logger().error(f"Collision check future failed: {exc}")
+            self._last_result = False
+            return False
+        finally:
+            self._pending_future = None
+            self._pending_angles = None
+
+    def check_state_collision_free(self, joint_angles: List[float]) -> bool:
+        """
+        Unified entry method required by API.
+
+        Non-blocking behavior:
+        - If no request is pending: start async request and return last known result
+          (or True when no history exists, optimistic default).
+        - If request is pending: poll once and return available result or optimistic default.
+        """
+        if self._pending_future is None:
+            started = self.request_collision_check(joint_angles)
+            if not started:
+                return self._last_result if self._last_result is not None else True
+            return self._last_result if self._last_result is not None else True
+
+        polled = self.poll_collision_result()
+        if polled is None:
+            return self._last_result if self._last_result is not None else True
+        return polled
+
+
+class FMPCore:
+    """真实 FMP 调制模块（当前为可运行骨架版本）。"""
+
+    def __init__(self, node: Node) -> None:
+        self._node = node
+        self._node.get_logger().info("Initializing FMP Model...")
+
+        # 初始化一条虚拟 6D 示教轨迹（6个关节，150个轨迹点）
+        self.time_axis = np.linspace(0.0, 10.0, 150)
+        self.nominal_intent = np.zeros((6, 150), dtype=float)
+
+        # 给关节0加入轻微正弦波，便于在安全场景观察连续运动
+        self.nominal_intent[0, :] = np.sin(self.time_axis) * 0.5
+
+    def modulate(self, nominal_point: List[float], via_points: Optional[np.ndarray] = None) -> np.ndarray:
+        """
+        返回轨迹矩阵，形状固定为 (6, N)。
+        """
+        _ = nominal_point  # 目前保留接口，后续接真实 FMP 调制会用到
+
+        # 核心修复：安全场景必须返回完整 6xN 轨迹，不能返回 1x6 单点。
+        if via_points is None:
+            return self.nominal_intent
+
+        via_points_arr = np.asarray(via_points, dtype=float)
+        if via_points_arr.size == 0:
+            return self.nominal_intent
+
+        # 危险场景：这里后续接入真实 fmp_core.modulate_trajectory。
+        # 当前保持可运行兜底，先返回 nominal intent，保证维度正确。
+        return self.nominal_intent
+
+
+class IntentBiasedRRT:
+    """Placeholder intent-biased local planner."""
+
+    def __init__(self, node: Node) -> None:
+        self._node = node
+
+    def plan(self, current_point: List[float]) -> np.ndarray:
+        """
+        Return placeholder via points / local path in joint space.
+        """
+        base = np.asarray(current_point, dtype=float).reshape(1, -1)
+        offset = np.full_like(base, 0.05)
+        via = base + offset
+        return via
+
+
+class IntentHybridPlannerNode(Node):
+    """Single unified orchestrator node."""
+
+    UR7E_JOINT_NAMES = [
+        "shoulder_pan_joint",
+        "shoulder_lift_joint",
+        "elbow_joint",
+        "wrist_1_joint",
+        "wrist_2_joint",
+        "wrist_3_joint",
+    ]
+
+    def __init__(self) -> None:
+        super().__init__("intent_hybrid_planner")
+
+        # -------------------------
+        # Runtime parameters
+        # -------------------------
+        self.declare_parameter(
+            "trajectory_action_name",
+            "/scaled_joint_trajectory_controller/follow_joint_trajectory",
+        )
+        self.declare_parameter("min_send_interval", 0.3)
+        self.declare_parameter("min_preempt_interval", 0.2)
+        self.declare_parameter("trajectory_diff_q_eps", 0.01)
+        self.declare_parameter("danger_replan_hysteresis", True)
+        self.declare_parameter("danger_hold_sec", 0.5)
+        self.declare_parameter("state_stale_timeout", 0.2)
+        self.declare_parameter("nominal_dt", 0.1)
+        self.declare_parameter("joint_limits_file", "")
+        self.declare_parameter("max_joint_velocity", [1.0] * len(self.UR7E_JOINT_NAMES))
+        self.declare_parameter("max_joint_acceleration", [2.0] * len(self.UR7E_JOINT_NAMES))
+
+        self.trajectory_action_name = (
+            self.get_parameter("trajectory_action_name").get_parameter_value().string_value
+        )
+        self.min_send_interval = (
+            self.get_parameter("min_send_interval").get_parameter_value().double_value
+        )
+        self.min_preempt_interval = (
+            self.get_parameter("min_preempt_interval").get_parameter_value().double_value
+        )
+        self.trajectory_diff_q_eps = (
+            self.get_parameter("trajectory_diff_q_eps").get_parameter_value().double_value
+        )
+        self.danger_replan_hysteresis = (
+            self.get_parameter("danger_replan_hysteresis").get_parameter_value().bool_value
+        )
+        self.danger_hold_sec = self.get_parameter("danger_hold_sec").get_parameter_value().double_value
+        self.state_stale_timeout = (
+            self.get_parameter("state_stale_timeout").get_parameter_value().double_value
+        )
+        self.nominal_dt = self.get_parameter("nominal_dt").get_parameter_value().double_value
+        self.joint_limits_file = (
+            self.get_parameter("joint_limits_file").get_parameter_value().string_value
+        )
+
+        self.vel_limits, self.acc_limits = self._load_joint_limits()
+
+        # Internal modules in a unified process (no extra ROS nodes).
+        self.scene_monitor = MoveItSceneMonitor(
+            node=self,
+            joint_names=self.UR7E_JOINT_NAMES,
+            group_name="manipulator",
+        )
+        self.fmp_core = FMPCore(self)
+        self.intent_rrt = IntentBiasedRRT(self)
+
+        # Trajectory execution adapter (placeholder).
+        self.trajectory_action_client = ActionClient(
+            self,
+            FollowJointTrajectory,
+            self.trajectory_action_name,
+        )
+        self.get_logger().info(
+            f"Trajectory action target: {self.trajectory_action_name}"
+        )
+
+        # Placeholder nominal joint point cache (6D zero pose initially).
+        self.current_nominal_point = [0.0] * len(self.UR7E_JOINT_NAMES)
+
+        # -------------------------
+        # Joint state cache for trajectory stitching
+        # -------------------------
+        self._q_now = np.zeros(len(self.UR7E_JOINT_NAMES), dtype=float)
+        self._dq_now = np.zeros(len(self.UR7E_JOINT_NAMES), dtype=float)
+        self._ddq_now = np.zeros(len(self.UR7E_JOINT_NAMES), dtype=float)
+        self._state_updated_monotonic = 0.0
+        self._last_joint_state_monotonic: Optional[float] = None
+        self._has_joint_state = False
+        self._joint_name_to_idx: Dict[str, int] = {}
+        self._last_stale_warn_ts = 0.0
+        self._stale_warn_interval_sec = 5.0
+
+        qos = QoSProfile(
+            reliability=ReliabilityPolicy.RELIABLE,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=50,
+        )
+        self.joint_state_sub = self.create_subscription(
+            JointState, "/joint_states", self._on_joint_states, qos
+        )
+
+        # -------------------------
+        # Action/dispatch state
+        # -------------------------
+        self._active_goal_handle = None
+        self._pending_goal_future = None
+        self._pending_cancel_future = None
+        self._last_send_monotonic = 0.0
+        self._last_preempt_monotonic = 0.0
+        self._last_sent_traj: Optional[np.ndarray] = None
+        self._last_sent_signature: Optional[str] = None
+        self._last_sent_meta: Dict[str, Any] = {}
+        self._last_danger_flag = False
+        self._danger_latched_until = 0.0
+        self._decision_counters: Dict[str, int] = {
+            "sent": 0,
+            "skipped_duplicate": 0,
+            "skipped_rate_limit": 0,
+            "skipped_stale_state": 0,
+            "preempted": 0,
+            "continued_active_goal": 0,
+        }
+
+        # Non-blocking state for two-phase orchestrator flow.
+        self._waiting_collision_result = False
+
+        # 10 Hz orchestrator loop.
+        self.orchestrator_timer = self.create_timer(0.1, self.orchestrator_loop)
+        self.get_logger().info("IntentHybridPlannerNode started with 10 Hz non-blocking orchestrator.")
+
+    def _load_joint_limits(self) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Priority:
+        1) joint_limits_file YAML
+        2) max_joint_velocity/max_joint_acceleration parameters
+        """
+        vel_default = np.array(
+            self.get_parameter("max_joint_velocity").get_parameter_value().double_array_value,
+            dtype=float,
+        )
+        acc_default = np.array(
+            self.get_parameter("max_joint_acceleration").get_parameter_value().double_array_value,
+            dtype=float,
+        )
+        if vel_default.size != len(self.UR7E_JOINT_NAMES):
+            vel_default = np.ones(len(self.UR7E_JOINT_NAMES), dtype=float)
+        if acc_default.size != len(self.UR7E_JOINT_NAMES):
+            acc_default = np.ones(len(self.UR7E_JOINT_NAMES), dtype=float) * 2.0
+
+        limits_path = self.joint_limits_file.strip()
+        if not limits_path:
+            self.get_logger().warn(
+                "joint_limits_file is empty. Fallback to conservative default limits."
+            )
+            return vel_default, acc_default
+
+        if yaml is None:
+            self.get_logger().warn(
+                "PyYAML is unavailable. Fallback to conservative default limits."
+            )
+            return vel_default, acc_default
+
+        p = Path(limits_path)
+        if not p.exists():
+            self.get_logger().warn(
+                f"joint_limits_file does not exist: {limits_path}. "
+                "Fallback to conservative default limits."
+            )
+            return vel_default, acc_default
+
+        try:
+            data = yaml.safe_load(p.read_text(encoding="utf-8"))
+        except Exception as exc:  # pylint: disable=broad-except
+            self.get_logger().warn(
+                f"Failed to parse joint limits YAML: {exc}. "
+                "Fallback to conservative default limits."
+            )
+            return vel_default, acc_default
+
+        jl = data.get("joint_limits", {}) if isinstance(data, dict) else {}
+        vel = vel_default.copy()
+        acc = acc_default.copy()
+        for i, name in enumerate(self.UR7E_JOINT_NAMES):
+            info = jl.get(name, {})
+            v = info.get("max_velocity", vel[i])
+            a = info.get("max_acceleration", acc[i])
+            try:
+                vel[i] = max(float(v), 1e-3)
+                acc[i] = max(float(a), 1e-3)
+            except Exception:
+                pass
+        self.get_logger().info(f"Loaded joint limits from {limits_path}")
+        return vel, acc
+
+    def _on_joint_states(self, msg: JointState) -> None:
+        if not msg.name:
+            return
+
+        if not self._joint_name_to_idx:
+            self._joint_name_to_idx = {n: i for i, n in enumerate(msg.name)}
+
+        if any(j not in self._joint_name_to_idx for j in self.UR7E_JOINT_NAMES):
+            # Joint names not complete in this message.
+            return
+
+        idx = [self._joint_name_to_idx[n] for n in self.UR7E_JOINT_NAMES]
+        if not msg.position or len(msg.position) < max(idx) + 1:
+            return
+
+        q_new = np.array([msg.position[i] for i in idx], dtype=float)
+
+        if msg.velocity and len(msg.velocity) >= max(idx) + 1:
+            dq_new = np.array([msg.velocity[i] for i in idx], dtype=float)
+        else:
+            dq_new = self._dq_now.copy()
+
+        now = time.monotonic()
+        if self._last_joint_state_monotonic is not None:
+            dt = max(now - self._last_joint_state_monotonic, 1e-6)
+            ddq_new = (dq_new - self._dq_now) / dt
+        else:
+            ddq_new = np.zeros_like(dq_new)
+
+        # Clamp acceleration estimate to configured limits to avoid spikes.
+        ddq_new = np.clip(ddq_new, -self.acc_limits, self.acc_limits)
+
+        self._q_now = q_new
+        self._dq_now = dq_new
+        self._ddq_now = ddq_new
+        self._state_updated_monotonic = now
+        self._last_joint_state_monotonic = now
+        self._has_joint_state = True
+        self.current_nominal_point = q_new.tolist()
+
+    def _is_state_stale(self) -> bool:
+        if not self._has_joint_state:
+            return True
+        age = time.monotonic() - self._state_updated_monotonic
+        return age > self.state_stale_timeout
+
+    def _trajectory_signature(self, traj: np.ndarray) -> str:
+        flat_head = np.round(traj[:, 0], 4).tolist()
+        flat_tail = np.round(traj[:, -1], 4).tolist()
+        return f"{traj.shape[1]}|{flat_head}|{flat_tail}|dt={self.nominal_dt:.4f}"
+
+    def _trajectory_diff_max(self, a: np.ndarray, b: np.ndarray) -> float:
+        m = min(a.shape[1], b.shape[1])
+        if m <= 0:
+            return float("inf")
+        return float(np.max(np.abs(a[:, :m] - b[:, :m])))
+
+    def _is_new_trajectory_better(self, meta: Dict[str, Any]) -> bool:
+        """
+        Heuristic:
+        - Prefer larger min_obstacle_distance
+        - Prefer smaller risk_window_sec
+        """
+        old = self._last_sent_meta
+        if not old:
+            return True
+        new_dist = float(meta.get("min_obstacle_distance", -1.0))
+        old_dist = float(old.get("min_obstacle_distance", -1.0))
+        new_win = float(meta.get("risk_window_sec", 1e9))
+        old_win = float(old.get("risk_window_sec", 1e9))
+        if new_dist > old_dist + 1e-4:
+            return True
+        if new_win < old_win - 1e-4:
+            return True
+        return False
+
+    def _build_time_array(self, n_points: int, dt: float) -> np.ndarray:
+        return np.arange(n_points, dtype=float) * max(dt, 1e-3)
+
+    def _scale_time_for_limits(self, q: np.ndarray, t: np.ndarray) -> np.ndarray:
+        if q.shape[1] < 2:
+            return t
+
+        dt_seg = np.diff(t)
+        dt_seg = np.maximum(dt_seg, 1e-6)
+        dq = np.diff(q, axis=1)
+        vel = np.abs(dq / dt_seg[None, :])
+        vel_ratio = np.max(vel / self.vel_limits[:, None])
+
+        # Acceleration estimation (centered on inner points)
+        acc_ratio = 1.0
+        if q.shape[1] >= 3:
+            v = dq / dt_seg[None, :]
+            dt_mid = (dt_seg[:-1] + dt_seg[1:]) / 2.0
+            a = np.abs(np.diff(v, axis=1) / np.maximum(dt_mid[None, :], 1e-6))
+            acc_ratio = np.max(a / self.acc_limits[:, None])
+
+        scale = max(1.0, float(vel_ratio), float(acc_ratio))
+        if scale <= 1.0:
+            return t
+        return t * scale
+
+    def _compute_vel_acc(self, q: np.ndarray, t: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        n = q.shape[1]
+        v = np.zeros_like(q)
+        a = np.zeros_like(q)
+
+        # Finite difference for velocities.
+        for k in range(1, n):
+            dt = max(t[k] - t[k - 1], 1e-6)
+            v[:, k] = (q[:, k] - q[:, k - 1]) / dt
+        v[:, 0] = self._dq_now
+
+        # Finite difference for accelerations.
+        for k in range(1, n):
+            dt = max(t[k] - t[k - 1], 1e-6)
+            a[:, k] = (v[:, k] - v[:, k - 1]) / dt
+        a[:, 0] = self._ddq_now
+
+        # Clamp to configured limits.
+        v = np.clip(v, -self.vel_limits[:, None], self.vel_limits[:, None])
+        a = np.clip(a, -self.acc_limits[:, None], self.acc_limits[:, None])
+        return v, a
+
+    def _send_goal_async(self, traj_msg: JointTrajectory) -> None:
+        goal = FollowJointTrajectory.Goal()
+        goal.trajectory = traj_msg
+
+        self._pending_goal_future = self.trajectory_action_client.send_goal_async(goal)
+
+        def _on_goal_response(fut):
+            try:
+                gh = fut.result()
+            except Exception as exc:  # pylint: disable=broad-except
+                self.get_logger().error(f"send_goal_async failed: {exc}")
+                self._pending_goal_future = None
+                return
+            self._pending_goal_future = None
+            if gh is None or not gh.accepted:
+                self.get_logger().warn("Trajectory goal rejected by action server.")
+                return
+            self._active_goal_handle = gh
+            result_future = gh.get_result_async()
+
+            def _on_result(res_fut):
+                try:
+                    _ = res_fut.result()
+                except Exception as exc2:  # pylint: disable=broad-except
+                    self.get_logger().warn(f"Trajectory result future failed: {exc2}")
+                finally:
+                    self._active_goal_handle = None
+
+            result_future.add_done_callback(_on_result)
+
+        self._pending_goal_future.add_done_callback(_on_goal_response)
+
+    def _cancel_active_goal(self) -> None:
+        if self._active_goal_handle is None:
+            return
+        self._pending_cancel_future = self._active_goal_handle.cancel_goal_async()
+
+        def _on_cancel_done(_):
+            self._pending_cancel_future = None
+            # Let next goal callback overwrite handle when accepted.
+
+        self._pending_cancel_future.add_done_callback(_on_cancel_done)
+
+    def execute_trajectory(self, trajectory_matrix: np.ndarray, meta: Optional[Dict[str, Any]] = None) -> str:
+        """
+        Execute trajectory with stitching + de-dup + preemption decisions.
+        Returns decision status:
+        sent / skipped_duplicate / skipped_rate_limit / skipped_stale_state
+        / preempted / continued_active_goal
+        """
+        meta = dict(meta or {})
+        danger = bool(meta.get("danger", False))
+
+        traj = np.asarray(trajectory_matrix, dtype=float)
+        if traj.ndim == 1:
+            traj = traj.reshape(1, -1)
+        if traj.shape[0] != len(self.UR7E_JOINT_NAMES):
+            self.get_logger().error(
+                f"execute_trajectory rejected: expected {len(self.UR7E_JOINT_NAMES)}xN, got {traj.shape}"
+            )
+            return "rejected_bad_shape"
+
+        if self._is_state_stale():
+            now = time.monotonic()
+            if now - self._last_stale_warn_ts > self._stale_warn_interval_sec:
+                self.get_logger().warn(
+                    "Joint state is stale or unavailable. Skip trajectory send this cycle."
+                )
+                self._last_stale_warn_ts = now
+            self._decision_counters["skipped_stale_state"] += 1
+            return "skipped_stale_state"
+
+        # Stitch trajectory start to current hardware state.
+        stitched = np.hstack([self._q_now.reshape(-1, 1), traj])
+        n_points = stitched.shape[1]
+        if n_points < 2:
+            stitched = np.hstack([stitched, stitched])
+            n_points = 2
+
+        # Build monotonic time and enforce dynamics limits by scaling.
+        t = self._build_time_array(n_points, self.nominal_dt)
+        t = self._scale_time_for_limits(stitched, t)
+        vel, acc = self._compute_vel_acc(stitched, t)
+
+        # Hard constraints for first point alignment.
+        vel[:, 0] = self._dq_now
+        acc[:, 0] = self._ddq_now
+
+        now = time.monotonic()
+        signature = self._trajectory_signature(stitched)
+        diff = (
+            float("inf")
+            if self._last_sent_traj is None
+            else self._trajectory_diff_max(stitched, self._last_sent_traj)
+        )
+
+        # Skip duplicate in nominal-safe cycles.
+        if (not danger) and (self._last_sent_signature == signature or diff < self.trajectory_diff_q_eps):
+            self._decision_counters["skipped_duplicate"] += 1
+            return "skipped_duplicate"
+
+        # Rate limit for non-danger cycles.
+        if (not danger) and (now - self._last_send_monotonic < self.min_send_interval):
+            self._decision_counters["skipped_rate_limit"] += 1
+            return "skipped_rate_limit"
+
+        # Decide preemption.
+        has_active = self._active_goal_handle is not None
+        can_preempt = now - self._last_preempt_monotonic >= self.min_preempt_interval
+        should_preempt = danger and has_active and can_preempt and self._is_new_trajectory_better(meta)
+        if danger and has_active and (not should_preempt):
+            self._decision_counters["continued_active_goal"] += 1
+            return "continued_active_goal"
+
+        if should_preempt:
+            self._cancel_active_goal()
+            self._last_preempt_monotonic = now
+            decision = "preempted"
+            self._decision_counters["preempted"] += 1
+        else:
+            decision = "sent"
+            self._decision_counters["sent"] += 1
+
+        # Construct action goal trajectory.
+        traj_msg = JointTrajectory()
+        traj_msg.joint_names = list(self.UR7E_JOINT_NAMES)
+        for k in range(n_points):
+            pt = JointTrajectoryPoint()
+            pt.positions = stitched[:, k].tolist()
+            pt.velocities = vel[:, k].tolist()
+            pt.accelerations = acc[:, k].tolist()
+            sec = int(t[k])
+            nanosec = int((t[k] - sec) * 1e9)
+            pt.time_from_start = Duration(sec=sec, nanosec=nanosec)
+            traj_msg.points.append(pt)
+
+        if not self.trajectory_action_client.server_is_ready():
+            self.get_logger().warn("Action server is not ready, skip send this cycle.")
+            return "skipped_action_not_ready"
+
+        self._send_goal_async(traj_msg)
+        self._last_send_monotonic = now
+        self._last_sent_traj = stitched.copy()
+        self._last_sent_signature = signature
+        self._last_sent_meta = dict(meta)
+
+        self.get_logger().info(
+            "execute_trajectory: "
+            f"decision={decision}, points={n_points}, diff={diff:.5f}, "
+            f"danger={danger}, sent_count={self._decision_counters['sent']}, "
+            f"skip_dup={self._decision_counters['skipped_duplicate']}"
+        )
+        return decision
+
+    def orchestrator_loop(self) -> None:
+        """
+        Two-phase non-blocking orchestrator:
+        Phase A: send collision request and return immediately.
+        Phase B: poll collision result; when ready, run planning/modulation/execution.
+        """
+        nominal = list(self.current_nominal_point)
+
+        # Phase A: no pending request -> send async check and return.
+        if not self._waiting_collision_result:
+            sent = self.scene_monitor.request_collision_check(nominal)
+            if sent:
+                self._waiting_collision_result = True
+                self.get_logger().debug("Phase A: collision check request sent.")
+            else:
+                self.get_logger().debug("Phase A: collision request not sent this cycle.")
+            return
+
+        # Phase B: pending request -> poll once, keep non-blocking behavior.
+        collision_free = self.scene_monitor.poll_collision_result()
+        if collision_free is None:
+            self.get_logger().debug("Phase B: collision result pending, skip this tick.")
+            return
+
+        self._waiting_collision_result = False
+
+        # Danger hysteresis to avoid oscillatory triggering.
+        now = time.monotonic()
+        raw_danger = not collision_free
+        if raw_danger:
+            self._danger_latched_until = now + self.danger_hold_sec
+        if self.danger_replan_hysteresis:
+            danger = raw_danger or (now < self._danger_latched_until)
+        else:
+            danger = raw_danger
+
+        danger_event = danger and (not self._last_danger_flag)
+        self._last_danger_flag = danger
+
+        if not danger:
+            self.get_logger().info("Phase B: nominal state collision-free. Skip local replan.")
+            modulated = self.fmp_core.modulate(nominal_point=nominal, via_points=None)
+            meta = {
+                "danger": False,
+                "danger_event": False,
+                "min_obstacle_distance": 1.0,
+                "risk_window_sec": 0.0,
+            }
+        else:
+            self.get_logger().warn("Phase B: danger detected. Trigger IntentBiasedRRT -> FMP modulation.")
+            via_points = self.intent_rrt.plan(current_point=nominal)
+            modulated = self.fmp_core.modulate(nominal_point=nominal, via_points=via_points)
+            meta = {
+                "danger": True,
+                "danger_event": danger_event,
+                "min_obstacle_distance": 0.0,
+                "risk_window_sec": self.danger_hold_sec,
+            }
+
+        decision = self.execute_trajectory(modulated, meta=meta)
+        self.get_logger().debug(f"Dispatch decision: {decision}")
+
+
+def main(args=None) -> None:
+    rclpy.init(args=args)
+    node = IntentHybridPlannerNode()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        # Avoid extra rosout errors when context is already being torn down.
+        pass
+    finally:
+        try:
+            node.destroy_node()
+        except Exception:
+            pass
+        try:
+            if rclpy.ok():
+                rclpy.shutdown()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    main()
