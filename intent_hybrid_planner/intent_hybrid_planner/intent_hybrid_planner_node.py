@@ -26,6 +26,9 @@ from sensor_msgs.msg import JointState
 from trajectory_msgs.msg import JointTrajectory
 from trajectory_msgs.msg import JointTrajectoryPoint
 
+from . import fmp_core
+from .intent_biased_rrt import IntentBiasedRRT
+
 try:
     import yaml
 except Exception:  # pragma: no cover - optional dependency
@@ -182,22 +185,6 @@ class FMPCore:
         return self.nominal_intent
 
 
-class IntentBiasedRRT:
-    """Placeholder intent-biased local planner."""
-
-    def __init__(self, node: Node) -> None:
-        self._node = node
-
-    def plan(self, current_point: List[float]) -> np.ndarray:
-        """
-        Return placeholder via points / local path in joint space.
-        """
-        base = np.asarray(current_point, dtype=float).reshape(1, -1)
-        offset = np.full_like(base, 0.05)
-        via = base + offset
-        return via
-
-
 class IntentHybridPlannerNode(Node):
     """Single unified orchestrator node."""
 
@@ -264,7 +251,20 @@ class IntentHybridPlannerNode(Node):
             group_name="manipulator",
         )
         self.fmp_core = FMPCore(self)
-        self.intent_rrt = IntentBiasedRRT(self)
+
+        # 构建给 RRT 用的同步碰撞检查器。
+        # 现阶段为防止阻塞 10Hz，先默认放行，专注跑通数学流。
+        def rrt_collision_checker(state: np.ndarray) -> bool:
+            _ = state
+            return True
+
+        # 实例化真实的 6D IntentBiasedRRT（保守实时预算）。
+        self.intent_rrt = IntentBiasedRRT(
+            collision_checker_fn=rrt_collision_checker,
+            step_size=0.05,
+            max_iter=80,
+            timeout_sec=0.04,
+        )
 
         # Trajectory execution adapter (placeholder).
         self.trajectory_action_client = ActionClient(
@@ -722,8 +722,18 @@ class IntentHybridPlannerNode(Node):
             }
         else:
             self.get_logger().warn("Phase B: danger detected. Trigger IntentBiasedRRT -> FMP modulation.")
-            via_points = self.intent_rrt.plan(current_point=nominal)
-            modulated = self.fmp_core.modulate(nominal_point=nominal, via_points=via_points)
+            via_points, via_times, rrt_meta = self.intent_rrt.plan(
+                start=np.array(nominal, dtype=float),
+                goal=self.fmp_core.nominal_intent[:, -1],
+                intent_path=self.fmp_core.nominal_intent.T,
+                t_start=0.0,
+                t_end=10.0,
+            )
+            _ = via_times
+            self.get_logger().info(
+                f"RRT Iterations: {rrt_meta['iter_used']}, Time: {rrt_meta['time_ms']:.1f}ms"
+            )
+            modulated = self.fmp_core.modulate(nominal_point=nominal, via_points=via_points.T)
             meta = {
                 "danger": True,
                 "danger_event": danger_event,
