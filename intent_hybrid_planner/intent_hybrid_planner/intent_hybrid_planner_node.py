@@ -153,37 +153,70 @@ class MoveItSceneMonitor:
 
 
 class FMPCore:
-    """真实 FMP 调制模块（当前为可运行骨架版本）。"""
+    """真实 FMP 调制模块。"""
 
     def __init__(self, node: Node) -> None:
         self._node = node
         self._node.get_logger().info("Initializing FMP Model...")
 
-        # 初始化一条虚拟 6D 示教轨迹（6个关节，150个轨迹点）
+        # 横向基座扫掠名义轨迹（6x150），用于稳定触发密林障碍碰撞分支。
         self.time_axis = np.linspace(0.0, 10.0, 150)
-        self.nominal_intent = np.zeros((6, 150), dtype=float)
+        start_q = np.array([-0.8, -1.57, 1.57, -1.57, -1.57, 0.0], dtype=float)
+        end_q = np.array([0.8, -1.57, 1.57, -1.57, -1.57, 0.0], dtype=float)
+        blend = np.linspace(0.0, 1.0, self.time_axis.size, dtype=float)
+        self.nominal_intent = (
+            start_q[:, None] + (end_q - start_q)[:, None] * blend[None, :]
+        )
 
-        # 给关节0加入轻微正弦波，便于在安全场景观察连续运动
-        self.nominal_intent[0, :] = np.sin(self.time_axis) * 0.5
+        # 离线训练真实 FMP 模型（失败则回退名义轨迹）
+        try:
+            self.fmp_model = fmp_core.train_fmp_model(
+                demo_traj=self.nominal_intent,
+                time_axis=self.time_axis,
+                N_C=15,
+                alpha=2.0,
+            )
+        except Exception as exc:  # pylint: disable=broad-except
+            self._node.get_logger().error(f"FMP Train Error: {exc}")
+            self.fmp_model = None
 
-    def modulate(self, nominal_point: List[float], via_points: Optional[np.ndarray] = None) -> np.ndarray:
+    def modulate(
+        self,
+        nominal_point: List[float],
+        via_points: Optional[np.ndarray] = None,
+        via_times: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
         """
         返回轨迹矩阵，形状固定为 (6, N)。
         """
-        _ = nominal_point  # 目前保留接口，后续接真实 FMP 调制会用到
-
-        # 核心修复：安全场景必须返回完整 6xN 轨迹，不能返回 1x6 单点。
-        if via_points is None:
+        _ = nominal_point
+        if via_points is None or via_times is None or self.fmp_model is None:
             return self.nominal_intent
 
         via_points_arr = np.asarray(via_points, dtype=float)
-        if via_points_arr.size == 0:
+        via_times_arr = np.asarray(via_times, dtype=float).reshape(-1)
+        if via_points_arr.size == 0 or via_times_arr.size == 0:
             return self.nominal_intent
 
-        # 危险场景：这里后续接入真实 fmp_core.modulate_trajectory。
-        # 当前保持可运行兜底，先返回 nominal intent，保证维度正确。
-        return self.nominal_intent
+        # via_points 必须是 (6, M)，且与 via_times 的 M 对齐。
+        if via_points_arr.ndim != 2:
+            return self.nominal_intent
+        if via_points_arr.shape[0] != self.nominal_intent.shape[0]:
+            return self.nominal_intent
+        if via_points_arr.shape[1] != via_times_arr.size:
+            return self.nominal_intent
 
+        try:
+            return fmp_core.modulate_trajectory(
+                fmp_model=self.fmp_model,
+                demo_traj=self.nominal_intent,
+                time_axis=self.time_axis,
+                via_points=via_points_arr,
+                via_times=via_times_arr,
+            )
+        except Exception as exc:  # pylint: disable=broad-except
+            self._node.get_logger().error(f"FMP Modulate Error: {exc}")
+            return self.nominal_intent
 
 class IntentHybridPlannerNode(Node):
     """Single unified orchestrator node."""
@@ -252,17 +285,68 @@ class IntentHybridPlannerNode(Node):
         )
         self.fmp_core = FMPCore(self)
 
-        # 构建给 RRT 用的同步碰撞检查器。
-        # 现阶段为防止阻塞 10Hz，先默认放行，专注跑通数学流。
+        # 纯内存碰撞检查器：10障碍球 + 简化UR7e三点FK，用于高密度场景压测。
+        obstacle_spheres = [
+            np.array([0.45, 0.00, 0.40, 0.12], dtype=float),
+            np.array([0.45, 0.20, 0.40, 0.12], dtype=float),
+            np.array([0.45, -0.20, 0.40, 0.12], dtype=float),
+            np.array([0.30, 0.30, 0.40, 0.12], dtype=float),
+            np.array([0.30, -0.30, 0.40, 0.12], dtype=float),
+            np.array([0.60, 0.15, 0.40, 0.12], dtype=float),
+            np.array([0.60, -0.15, 0.40, 0.12], dtype=float),
+            np.array([0.50, 0.40, 0.40, 0.12], dtype=float),
+            np.array([0.50, -0.40, 0.40, 0.12], dtype=float),
+            np.array([0.20, 0.00, 0.40, 0.12], dtype=float),
+        ]
+        L1 = 0.163
+        L2 = 0.479
+        L3 = 0.392
+        safety_margin = 0.10
+
         def rrt_collision_checker(state: np.ndarray) -> bool:
-            _ = state
+            q = np.asarray(state, dtype=float).reshape(-1)
+            if q.size < 3:
+                return False
+
+            q1 = float(q[0])
+            q2 = float(q[1])
+            q3 = float(q[2])
+
+            c1 = np.cos(q1)
+            s1 = np.sin(q1)
+            c2 = np.cos(q2)
+            s2 = np.sin(q2)
+            c23 = np.cos(q2 + q3)
+            s23 = np.sin(q2 + q3)
+
+            shoulder = np.array([0.0, 0.0, L1], dtype=float)
+            elbow = np.array(
+                [c1 * L2 * c2, s1 * L2 * c2, L1 + L2 * s2],
+                dtype=float,
+            )
+            wrist = np.array(
+                [
+                    c1 * (L2 * c2 + L3 * c23),
+                    s1 * (L2 * c2 + L3 * c23),
+                    L1 + L2 * s2 + L3 * s23,
+                ],
+                dtype=float,
+            )
+
+            arm_points = (shoulder, elbow, wrist)
+            for obs in obstacle_spheres:
+                center = obs[:3]
+                threshold = float(obs[3] + safety_margin)
+                for p in arm_points:
+                    if float(np.linalg.norm(p - center)) < threshold:
+                        return False
             return True
 
-        # 实例化真实的 6D IntentBiasedRRT（保守实时预算）。
+        # 密林场景参数：在40ms预算内提高搜索分辨率。
         self.intent_rrt = IntentBiasedRRT(
             collision_checker_fn=rrt_collision_checker,
-            step_size=0.05,
-            max_iter=80,
+            step_size=0.1,
+            max_iter=150,
             timeout_sec=0.04,
         )
 
@@ -729,11 +813,14 @@ class IntentHybridPlannerNode(Node):
                 t_start=0.0,
                 t_end=10.0,
             )
-            _ = via_times
             self.get_logger().info(
                 f"RRT Iterations: {rrt_meta['iter_used']}, Time: {rrt_meta['time_ms']:.1f}ms"
             )
-            modulated = self.fmp_core.modulate(nominal_point=nominal, via_points=via_points.T)
+            modulated = self.fmp_core.modulate(
+                nominal_point=nominal,
+                via_points=via_points,
+                via_times=via_times,
+            )
             meta = {
                 "danger": True,
                 "danger_event": danger_event,

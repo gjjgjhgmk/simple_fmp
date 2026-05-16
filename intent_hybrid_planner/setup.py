@@ -20,7 +20,7 @@ setup(
     entry_points={
         "console_scripts": [
             "intent_hybrid_planner_node = intent_hybrid_planner.intent_hybrid_planner_node:main",
+            "spawn_obstacles = intent_hybrid_planner.spawn_obstacles:main",
         ],
     },
 )
-
