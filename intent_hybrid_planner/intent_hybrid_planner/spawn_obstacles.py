@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Spawn a dense 10-obstacle forest into MoveIt planning scene.
+Spawn a compact 2-obstacle benchmark scene into MoveIt planning scene.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from std_msgs.msg import Header
 
 
 class SpawnObstaclesNode(Node):
-    """Publish 10 cylindrical collision objects to /planning_scene."""
+    """Publish 2 cylindrical collision objects to /planning_scene."""
 
     def __init__(self) -> None:
         super().__init__("spawn_obstacles")
@@ -31,7 +31,7 @@ class SpawnObstaclesNode(Node):
         self._pub.publish(scene)
         self._publish_count += 1
         self.get_logger().info(
-            f"Published dense forest planning scene ({self._publish_count}/{self._max_publish})."
+            f"Published 2-obstacle planning scene ({self._publish_count}/{self._max_publish})."
         )
 
         if self._publish_count >= self._max_publish:
@@ -44,14 +44,6 @@ class SpawnObstaclesNode(Node):
         positions = [
             (0.45, 0.00, 0.40),  # 1 intentional collision target
             (0.45, 0.20, 0.40),  # 2 intentional collision target
-            (0.45, -0.20, 0.40),
-            (0.30, 0.30, 0.40),
-            (0.30, -0.30, 0.40),
-            (0.60, 0.15, 0.40),
-            (0.60, -0.15, 0.40),
-            (0.50, 0.40, 0.40),
-            (0.50, -0.40, 0.40),
-            (0.20, 0.00, 0.40),
         ]
 
         out: list[CollisionObject] = []
@@ -89,4 +81,3 @@ def main(args=None) -> None:
 
 if __name__ == "__main__":
     main()
-

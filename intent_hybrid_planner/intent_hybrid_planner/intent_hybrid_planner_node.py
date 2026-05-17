@@ -9,6 +9,8 @@ Target:
 """
 
 import time
+import csv
+import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -20,11 +22,13 @@ from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 
 from builtin_interfaces.msg import Duration
 from control_msgs.action import FollowJointTrajectory
+from geometry_msgs.msg import Point
 from moveit_msgs.msg import RobotState
 from moveit_msgs.srv import GetStateValidity
 from sensor_msgs.msg import JointState
 from trajectory_msgs.msg import JointTrajectory
 from trajectory_msgs.msg import JointTrajectoryPoint
+from visualization_msgs.msg import Marker, MarkerArray
 
 from . import fmp_core
 from .intent_biased_rrt import IntentBiasedRRT
@@ -230,6 +234,117 @@ class IntentHybridPlannerNode(Node):
         "wrist_3_joint",
     ]
 
+    @staticmethod
+    def _stats_from_samples(samples: List[float]) -> Dict[str, float]:
+        if not samples:
+            return {"mean": 0.0, "p95": 0.0, "max": 0.0, "count": 0}
+        arr = np.asarray(samples, dtype=float)
+        return {
+            "mean": float(np.mean(arr)),
+            "p95": float(np.percentile(arr, 95)),
+            "max": float(np.max(arr)),
+            "count": int(arr.size),
+        }
+
+    def _write_benchmark_results(self) -> None:
+        result_dir = Path.cwd() / "result"
+        result_dir.mkdir(parents=True, exist_ok=True)
+
+        ts_str = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+        stem = f"hybrid_2obs_{ts_str}"
+        csv_path = result_dir / f"{stem}.csv"
+        json_path = result_dir / f"{stem}.json"
+
+        timing_stats = {
+            "collision_check_ms": self._stats_from_samples(self._timing_samples["collision_check_ms"]),
+            "rrt_plan_ms": self._stats_from_samples(self._timing_samples["rrt_plan_ms"]),
+            "fmp_modulate_ms": self._stats_from_samples(self._timing_samples["fmp_modulate_ms"]),
+            "execute_trajectory_ms": self._stats_from_samples(self._timing_samples["execute_trajectory_ms"]),
+            "orchestrator_total_ms": self._stats_from_samples(self._timing_samples["orchestrator_total_ms"]),
+        }
+        rrt_iter_stats = self._stats_from_samples(self._rrt_iter_samples)
+        rrt_time_stats = self._stats_from_samples(self._rrt_time_ms_samples)
+        rrt_queries_stats = self._stats_from_samples(self._rrt_collision_queries_samples)
+
+        data = {
+            "benchmark": "hybrid_2obs",
+            "timestamp": ts_str,
+            "window_sec": float(self._stats_window_sec),
+            "counts": {
+                "danger_count": int(self._danger_count),
+                "danger_event_count": int(self._danger_event_count),
+                "nominal_count": int(self._nominal_count),
+                "rrt_call_count": int(self._rrt_call_count),
+                "rrt_timeout_count": int(self._rrt_timeout_count),
+                "orchestrator_phase_b_count": int(self._orchestrator_phase_b_count),
+            },
+            "rrt": {
+                "iter": {
+                    "mean": float(rrt_iter_stats["mean"]),
+                    "max": float(rrt_iter_stats["max"]),
+                    "count": int(rrt_iter_stats["count"]),
+                },
+                "time_ms": rrt_time_stats,
+                "collision_queries": {
+                    "mean": float(rrt_queries_stats["mean"]),
+                    "max": float(rrt_queries_stats["max"]),
+                    "count": int(rrt_queries_stats["count"]),
+                },
+            },
+            "timings_ms": timing_stats,
+            "decision_counters": dict(self._decision_counters),
+        }
+
+        csv_row = {
+            "benchmark": data["benchmark"],
+            "timestamp": data["timestamp"],
+            "window_sec": data["window_sec"],
+            "danger_count": data["counts"]["danger_count"],
+            "danger_event_count": data["counts"]["danger_event_count"],
+            "nominal_count": data["counts"]["nominal_count"],
+            "rrt_call_count": data["counts"]["rrt_call_count"],
+            "rrt_timeout_count": data["counts"]["rrt_timeout_count"],
+            "rrt_iter_mean": data["rrt"]["iter"]["mean"],
+            "rrt_iter_max": data["rrt"]["iter"]["max"],
+            "rrt_time_ms_mean": data["rrt"]["time_ms"]["mean"],
+            "rrt_time_ms_p95": data["rrt"]["time_ms"]["p95"],
+            "rrt_time_ms_max": data["rrt"]["time_ms"]["max"],
+            "rrt_collision_queries_mean": data["rrt"]["collision_queries"]["mean"],
+            "collision_check_ms_mean": data["timings_ms"]["collision_check_ms"]["mean"],
+            "collision_check_ms_p95": data["timings_ms"]["collision_check_ms"]["p95"],
+            "collision_check_ms_max": data["timings_ms"]["collision_check_ms"]["max"],
+            "rrt_plan_ms_mean": data["timings_ms"]["rrt_plan_ms"]["mean"],
+            "rrt_plan_ms_p95": data["timings_ms"]["rrt_plan_ms"]["p95"],
+            "rrt_plan_ms_max": data["timings_ms"]["rrt_plan_ms"]["max"],
+            "fmp_modulate_ms_mean": data["timings_ms"]["fmp_modulate_ms"]["mean"],
+            "fmp_modulate_ms_p95": data["timings_ms"]["fmp_modulate_ms"]["p95"],
+            "fmp_modulate_ms_max": data["timings_ms"]["fmp_modulate_ms"]["max"],
+            "execute_trajectory_ms_mean": data["timings_ms"]["execute_trajectory_ms"]["mean"],
+            "execute_trajectory_ms_p95": data["timings_ms"]["execute_trajectory_ms"]["p95"],
+            "execute_trajectory_ms_max": data["timings_ms"]["execute_trajectory_ms"]["max"],
+            "orchestrator_total_ms_mean": data["timings_ms"]["orchestrator_total_ms"]["mean"],
+            "orchestrator_total_ms_p95": data["timings_ms"]["orchestrator_total_ms"]["p95"],
+            "orchestrator_total_ms_max": data["timings_ms"]["orchestrator_total_ms"]["max"],
+            "decision_sent": int(self._decision_counters.get("sent", 0)),
+            "decision_preempted": int(self._decision_counters.get("preempted", 0)),
+            "decision_skipped_duplicate": int(self._decision_counters.get("skipped_duplicate", 0)),
+            "decision_skipped_rate_limit": int(self._decision_counters.get("skipped_rate_limit", 0)),
+            "decision_skipped_stale_state": int(self._decision_counters.get("skipped_stale_state", 0)),
+            "decision_continued_active_goal": int(self._decision_counters.get("continued_active_goal", 0)),
+        }
+
+        with csv_path.open("w", encoding="utf-8", newline="") as f_csv:
+            writer = csv.DictWriter(f_csv, fieldnames=list(csv_row.keys()))
+            writer.writeheader()
+            writer.writerow(csv_row)
+
+        with json_path.open("w", encoding="utf-8") as f_json:
+            json.dump(data, f_json, ensure_ascii=False, indent=2)
+
+        self.get_logger().info(
+            f"Benchmark results written: {csv_path} and {json_path}"
+        )
+
     def __init__(self) -> None:
         super().__init__("intent_hybrid_planner")
 
@@ -284,19 +399,12 @@ class IntentHybridPlannerNode(Node):
             group_name="manipulator",
         )
         self.fmp_core = FMPCore(self)
+        self.vis_pub = self.create_publisher(MarkerArray, "/planning_vis", 10)
 
-        # 纯内存碰撞检查器：10障碍球 + 简化UR7e三点FK，用于高密度场景压测。
+        # 纯内存碰撞检查器：2障碍球 + 简化UR7e三点FK。
         obstacle_spheres = [
             np.array([0.45, 0.00, 0.40, 0.12], dtype=float),
             np.array([0.45, 0.20, 0.40, 0.12], dtype=float),
-            np.array([0.45, -0.20, 0.40, 0.12], dtype=float),
-            np.array([0.30, 0.30, 0.40, 0.12], dtype=float),
-            np.array([0.30, -0.30, 0.40, 0.12], dtype=float),
-            np.array([0.60, 0.15, 0.40, 0.12], dtype=float),
-            np.array([0.60, -0.15, 0.40, 0.12], dtype=float),
-            np.array([0.50, 0.40, 0.40, 0.12], dtype=float),
-            np.array([0.50, -0.40, 0.40, 0.12], dtype=float),
-            np.array([0.20, 0.00, 0.40, 0.12], dtype=float),
         ]
         L1 = 0.163
         L2 = 0.479
@@ -342,11 +450,11 @@ class IntentHybridPlannerNode(Node):
                         return False
             return True
 
-        # 密林场景参数：在40ms预算内提高搜索分辨率。
+        # 稀疏场景参数：降低迭代上限以加速响应。
         self.intent_rrt = IntentBiasedRRT(
             collision_checker_fn=rrt_collision_checker,
             step_size=0.1,
-            max_iter=150,
+            max_iter=80,
             timeout_sec=0.04,
         )
 
@@ -405,6 +513,30 @@ class IntentHybridPlannerNode(Node):
             "skipped_stale_state": 0,
             "preempted": 0,
             "continued_active_goal": 0,
+        }
+
+        # 2-obstacle benchmark runtime statistics.
+        self._stats_window_sec = 60.0
+        self._stats_start_monotonic = time.monotonic()
+        self._stats_written = False
+        self._pending_collision_request_ts: Optional[float] = None
+
+        self._danger_count = 0
+        self._danger_event_count = 0
+        self._nominal_count = 0
+        self._rrt_call_count = 0
+        self._rrt_timeout_count = 0
+        self._orchestrator_phase_b_count = 0
+
+        self._rrt_iter_samples: List[float] = []
+        self._rrt_time_ms_samples: List[float] = []
+        self._rrt_collision_queries_samples: List[float] = []
+        self._timing_samples: Dict[str, List[float]] = {
+            "collision_check_ms": [],
+            "rrt_plan_ms": [],
+            "fmp_modulate_ms": [],
+            "execute_trajectory_ms": [],
+            "orchestrator_total_ms": [],
         }
 
         # Non-blocking state for two-phase orchestrator flow.
@@ -756,19 +888,116 @@ class IntentHybridPlannerNode(Node):
         )
         return decision
 
+    def _get_fk_wrist(self, q: np.ndarray) -> Point:
+        arr = np.asarray(q, dtype=float).reshape(-1)
+        if arr.size < 3:
+            return Point()
+
+        L1 = 0.163
+        L2 = 0.479
+        L3 = 0.392
+
+        q1 = float(arr[0])
+        q2 = float(arr[1])
+        q3 = float(arr[2])
+
+        c1 = np.cos(q1)
+        s1 = np.sin(q1)
+        c2 = np.cos(q2)
+        s2 = np.sin(q2)
+        c23 = np.cos(q2 + q3)
+        s23 = np.sin(q2 + q3)
+
+        p = Point()
+        p.x = float(c1 * (L2 * c2 + L3 * c23))
+        p.y = float(s1 * (L2 * c2 + L3 * c23))
+        p.z = float(L1 + L2 * s2 + L3 * s23)
+        return p
+
+    def _publish_debug_markers(
+        self,
+        nominal_traj: np.ndarray,
+        via_points: Optional[np.ndarray],
+        modulated_traj: np.ndarray,
+    ) -> None:
+        arr = MarkerArray()
+
+        nominal = np.asarray(nominal_traj, dtype=float)
+        modulated = np.asarray(modulated_traj, dtype=float)
+        via = None if via_points is None else np.asarray(via_points, dtype=float)
+
+        # Marker 0: nominal intent (blue line).
+        m0 = Marker()
+        m0.header.frame_id = "base_link"
+        m0.ns = "planning_vis"
+        m0.id = 0
+        m0.type = Marker.LINE_STRIP
+        m0.action = Marker.ADD
+        m0.pose.orientation.w = 1.0
+        m0.scale.x = 0.01
+        m0.color.r = 0.0
+        m0.color.g = 0.0
+        m0.color.b = 1.0
+        m0.color.a = 0.5
+        if nominal.ndim == 2 and nominal.shape[0] >= 3:
+            for i in range(nominal.shape[1]):
+                m0.points.append(self._get_fk_wrist(nominal[:, i]))
+
+        # Marker 1: via-points (red spheres).
+        m1 = Marker()
+        m1.header.frame_id = "base_link"
+        m1.ns = "planning_vis"
+        m1.id = 1
+        m1.type = Marker.SPHERE_LIST
+        m1.action = Marker.ADD
+        m1.pose.orientation.w = 1.0
+        m1.scale.x = 0.06
+        m1.scale.y = 0.06
+        m1.scale.z = 0.06
+        m1.color.r = 1.0
+        m1.color.g = 0.0
+        m1.color.b = 0.0
+        m1.color.a = 1.0
+        if via is not None and via.ndim == 2 and via.shape[0] >= 3:
+            for i in range(via.shape[1]):
+                m1.points.append(self._get_fk_wrist(via[:, i]))
+
+        # Marker 2: modulated trajectory (green line).
+        m2 = Marker()
+        m2.header.frame_id = "base_link"
+        m2.ns = "planning_vis"
+        m2.id = 2
+        m2.type = Marker.LINE_STRIP
+        m2.action = Marker.ADD
+        m2.pose.orientation.w = 1.0
+        m2.scale.x = 0.015
+        m2.color.r = 0.0
+        m2.color.g = 1.0
+        m2.color.b = 0.0
+        m2.color.a = 0.8
+        if modulated.ndim == 2 and modulated.shape[0] >= 3:
+            for i in range(modulated.shape[1]):
+                m2.points.append(self._get_fk_wrist(modulated[:, i]))
+
+        arr.markers = [m0, m1, m2]
+        self.vis_pub.publish(arr)
+
     def orchestrator_loop(self) -> None:
         """
         Two-phase non-blocking orchestrator:
         Phase A: send collision request and return immediately.
         Phase B: poll collision result; when ready, run planning/modulation/execution.
         """
+        loop_t0 = time.monotonic()
         nominal = list(self.current_nominal_point)
+        via_points = None
 
         # Phase A: no pending request -> send async check and return.
         if not self._waiting_collision_result:
             sent = self.scene_monitor.request_collision_check(nominal)
             if sent:
                 self._waiting_collision_result = True
+                self._pending_collision_request_ts = time.monotonic()
                 self.get_logger().debug("Phase A: collision check request sent.")
             else:
                 self.get_logger().debug("Phase A: collision request not sent this cycle.")
@@ -781,9 +1010,16 @@ class IntentHybridPlannerNode(Node):
             return
 
         self._waiting_collision_result = False
+        self._orchestrator_phase_b_count += 1
+
+        now_ts = time.monotonic()
+        if self._pending_collision_request_ts is not None:
+            collision_check_ms = (now_ts - self._pending_collision_request_ts) * 1000.0
+            self._timing_samples["collision_check_ms"].append(float(collision_check_ms))
+        self._pending_collision_request_ts = None
 
         # Danger hysteresis to avoid oscillatory triggering.
-        now = time.monotonic()
+        now = now_ts
         raw_danger = not collision_free
         if raw_danger:
             self._danger_latched_until = now + self.danger_hold_sec
@@ -794,10 +1030,19 @@ class IntentHybridPlannerNode(Node):
 
         danger_event = danger and (not self._last_danger_flag)
         self._last_danger_flag = danger
+        if danger:
+            self._danger_count += 1
+        else:
+            self._nominal_count += 1
+        if danger_event:
+            self._danger_event_count += 1
 
         if not danger:
             self.get_logger().info("Phase B: nominal state collision-free. Skip local replan.")
+            t_mod0 = time.monotonic()
             modulated = self.fmp_core.modulate(nominal_point=nominal, via_points=None)
+            mod_ms = (time.monotonic() - t_mod0) * 1000.0
+            self._timing_samples["fmp_modulate_ms"].append(float(mod_ms))
             meta = {
                 "danger": False,
                 "danger_event": False,
@@ -806,6 +1051,9 @@ class IntentHybridPlannerNode(Node):
             }
         else:
             self.get_logger().warn("Phase B: danger detected. Trigger IntentBiasedRRT -> FMP modulation.")
+            self._rrt_call_count += 1
+
+            t_rrt0 = time.monotonic()
             via_points, via_times, rrt_meta = self.intent_rrt.plan(
                 start=np.array(nominal, dtype=float),
                 goal=self.fmp_core.nominal_intent[:, -1],
@@ -813,14 +1061,24 @@ class IntentHybridPlannerNode(Node):
                 t_start=0.0,
                 t_end=10.0,
             )
+            rrt_ms = (time.monotonic() - t_rrt0) * 1000.0
+            self._timing_samples["rrt_plan_ms"].append(float(rrt_ms))
+            self._rrt_iter_samples.append(float(rrt_meta.get("iter_used", 0)))
+            self._rrt_time_ms_samples.append(float(rrt_meta.get("time_ms", 0.0)))
+            self._rrt_collision_queries_samples.append(float(rrt_meta.get("collision_queries", 0)))
+            if bool(rrt_meta.get("timeout_hit", False)):
+                self._rrt_timeout_count += 1
             self.get_logger().info(
                 f"RRT Iterations: {rrt_meta['iter_used']}, Time: {rrt_meta['time_ms']:.1f}ms"
             )
+            t_mod0 = time.monotonic()
             modulated = self.fmp_core.modulate(
                 nominal_point=nominal,
                 via_points=via_points,
                 via_times=via_times,
             )
+            mod_ms = (time.monotonic() - t_mod0) * 1000.0
+            self._timing_samples["fmp_modulate_ms"].append(float(mod_ms))
             meta = {
                 "danger": True,
                 "danger_event": danger_event,
@@ -828,8 +1086,26 @@ class IntentHybridPlannerNode(Node):
                 "risk_window_sec": self.danger_hold_sec,
             }
 
+        self._publish_debug_markers(
+            self.fmp_core.nominal_intent,
+            via_points if danger else None,
+            modulated,
+        )
+
+        t_exec0 = time.monotonic()
         decision = self.execute_trajectory(modulated, meta=meta)
+        exec_ms = (time.monotonic() - t_exec0) * 1000.0
+        self._timing_samples["execute_trajectory_ms"].append(float(exec_ms))
+        total_ms = (time.monotonic() - loop_t0) * 1000.0
+        self._timing_samples["orchestrator_total_ms"].append(float(total_ms))
         self.get_logger().debug(f"Dispatch decision: {decision}")
+
+        if (not self._stats_written) and ((time.monotonic() - self._stats_start_monotonic) >= self._stats_window_sec):
+            try:
+                self._write_benchmark_results()
+            except Exception as exc:  # pylint: disable=broad-except
+                self.get_logger().error(f"Write benchmark results failed: {exc}")
+            self._stats_written = True
 
 
 def main(args=None) -> None:
